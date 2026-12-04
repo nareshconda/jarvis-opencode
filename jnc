@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""
+Jarvis OpenCode (jnc) by Naresh Conda
+Copyright (c) 2026 Naresh Conda. Released under the MIT License (see LICENSE).
+https://github.com/nareshconda/jarvis-opencode
+
+An offline coding agent for your terminal. jnc runs OpenCode (https://opencode.ai,
+MIT-licensed, by Anomaly; jnc is not affiliated with it) on Ollama models spread over
+up to three machines on your network: a Mac, a "Light" PC and a "Heavy" PC, each with
+a Fast and a Better model (6 slots). OpenCode works piece by piece: it greps, reads
+line ranges and edits by replacing small blocks, so a small local model can work on
+files far bigger than its context window.
+
+    jnc                 menu: pick a slot, test a model, restart your app, quit
+    jnc 5               start straight on slot 5 (Heavy Fast)
+    jnc heavy-better    same, by name
+    jnc --test 5        check slot 5 can really edit a file (or --test all)
+    jnc --check         check the setup (config, opencode, machines, SSH)
+    jnc --list          print the 6 slots
+    jnc --version       print the version
+    jnc 1 --dir ~/x     work in another folder
+    jnc 1 -- --help     pass anything after -- straight to opencode
+
+Settings live in ~/.config/jnc/config.env (created on first run). Fully offline:
+no web tools, no update checks, no model-list downloads, no sharing.
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "1.1.0"
+TOOL = "jnc"
+PRODUCT = "Jarvis OpenCode"
+AUTHOR = "Naresh"
+COPYRIGHT = "Copyright (c) 2026 Naresh Conda"
+REPO_URL = "https://github.com/nareshconda/jarvis-opencode"
+_XDG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CFG_DIR = _XDG / "jnc"
+LEGACY_CFG_DIR = _XDG / "jarvis-code"      # jnc 1.0 shared its config with jarvis-code
+if not (CFG_DIR / "config.env").exists() and (LEGACY_CFG_DIR / "config.env").exists():
+    CFG_DIR = LEGACY_CFG_DIR
+CFG_FILE = CFG_DIR / "config.env"
+
+# key, device, tier, Ollama URL var, model var, label var, device IP var.
+# The variable names match Jarvis's .env, so jnc can read that file directly
+# (JARVIS_ENV); anyone else just sets them in config.env. Set only the slots you have.
+# JARVIS_OPENCODE_FAST=code switches the Fast slots to the *_FAST_CODE_MODEL variables.
+OPTIONS = [
+    ("mac-fast",     "Mac",   "Fast",   "OLLAMA_MAC_URL",   "MAC_FAST_MODEL",               "MAC_FAST_LABEL",      "MAC_IP"),
+    ("mac-better",   "Mac",   "Better", "OLLAMA_MAC_URL",   "MAC_BETTER_MODEL",             "MAC_BETTER_LABEL",    "MAC_IP"),
+    ("light-fast",   "Light", "Fast",   "OLLAMA_LIGHT_URL", "OLLAMA_LIGHT_FAST_MODEL",      None,                  "OLD_PC_IP"),
+    ("light-better", "Light", "Better", "OLLAMA_LIGHT_URL", "OLLAMA_LIGHT_CODE_MODEL",      None,                  "OLD_PC_IP"),
+    ("heavy-fast",   "Heavy", "Fast",   "OLLAMA_HEAVY_URL", "OLLAMA_HEAVY_FAST_MODEL",      None,                  "NEW_PC_IP"),
+    ("heavy-better", "Heavy", "Better", "OLLAMA_HEAVY_URL", "OLLAMA_HEAVY_CODE_MODEL",      None,                  "NEW_PC_IP"),
+]
+FAST_CODE_VARS = {"mac-fast": ("MAC_FAST_CODE_MODEL", "MAC_FAST_CODE_LABEL"),
+                  "light-fast": ("OLLAMA_LIGHT_FAST_CODE_MODEL", None),
+                  "heavy-fast": ("OLLAMA_HEAVY_FAST_CODE_MODEL", None)}
+WAKEABLE = ("light", "heavy")   # the Mac can't be woken remotely
+DEFAULT_CTX = 32768          # OpenCode needs ~6.7k tokens before any code; 32k is the floor
+MIN_CTX = 24576
+SESSION_KEEPALIVE = "30m"
+
+CONFIG_TEMPLATE = """\
+# Jarvis OpenCode (jnc) settings: https://github.com/nareshconda/jarvis-opencode
+# Order of precedence: real environment variables > this file > JARVIS_ENV file.
+# Set only the slots you have; unset slots show as "not set" in the menu.
+
+# Optional: read models, IPs and Home Assistant details from another .env file
+# (for example Jarvis's own .env, which uses the same variable names as below).
+#JARVIS_ENV=~/jarvis/.env
+
+# Folder the agent works in. Default: the folder you run jnc from.
+#JARVIS_DIR=~/my-project
+
+# ---- Machines: Ollama URL and IP (the IP is used for the online check) --------
+#OLLAMA_MAC_URL=http://192.168.1.20:11434
+#MAC_IP=192.168.1.20
+#OLLAMA_LIGHT_URL=http://192.168.1.21:11434
+#OLD_PC_IP=192.168.1.21
+#OLLAMA_HEAVY_URL=http://192.168.1.22:11434
+#NEW_PC_IP=192.168.1.22
+
+# ---- Models: a Fast and a Better model per machine ----------------------------
+# Every model must support tool calling in Ollama (`ollama show <model>` lists
+# "tools" under Capabilities). Run `jnc --test <slot>` after setting one.
+#MAC_FAST_MODEL=qwen3:14b
+#MAC_FAST_LABEL=Qwen3 14B
+#MAC_BETTER_MODEL=qwen3:32b
+#MAC_BETTER_LABEL=Qwen3 32B
+#OLLAMA_LIGHT_FAST_MODEL=qwen3:8b
+#OLLAMA_LIGHT_CODE_MODEL=qwen3:14b
+#OLLAMA_HEAVY_FAST_MODEL=gemma4:12b
+#OLLAMA_HEAVY_CODE_MODEL=qwen3:32b
+
+# Use a different model for one jnc slot only (overrides the variables above).
+#JARVIS_OPENCODE_MODEL_HEAVY_FAST=qwen3:14b
+
+# Set to `code` to use these for the Fast slots instead of the *_FAST_MODEL ones.
+#JARVIS_OPENCODE_FAST=text
+#MAC_FAST_CODE_MODEL=
+#OLLAMA_LIGHT_FAST_CODE_MODEL=
+#OLLAMA_HEAVY_FAST_CODE_MODEL=
+
+# ---- Context window per slot (tokens, default 32768) --------------------------
+# OpenCode needs ~7k tokens before any code, so stay at 24576 or above. Lower one
+# only if `ollama ps` on that machine shows a CPU/GPU split.
+#JARVIS_OPENCODE_CTX_MAC_FAST=32768
+#JARVIS_OPENCODE_CTX_MAC_BETTER=32768
+#JARVIS_OPENCODE_CTX_LIGHT_FAST=32768
+#JARVIS_OPENCODE_CTX_LIGHT_BETTER=32768
+#JARVIS_OPENCODE_CTX_HEAVY_FAST=32768
+#JARVIS_OPENCODE_CTX_HEAVY_BETTER=32768
+
+# 1 = leave the model loaded after a session (default 0: unload it)
+#JARVIS_CODE_KEEP_LOADED=0
+
+# ---- Waking the Light/Heavy PCs (optional) ------------------------------------
+# Either Wake-on-LAN (the PC's MAC address, sent as a broadcast from this machine)...
+#JNC_WOL_LIGHT=aa:bb:cc:dd:ee:01
+#JNC_WOL_HEAVY=aa:bb:cc:dd:ee:02
+#JNC_WOL_BROADCAST=255.255.255.255
+# ...or a Home Assistant button entity that wakes it.
+#HOME_ASSISTANT_URL=http://homeassistant.local:8123
+#HOME_ASSISTANT_TOKEN=
+#JNC_WAKE_LIGHT_ENTITY=button.light_pc
+#JNC_WAKE_HEAVY_ENTITY=button.heavy_pc
+
+# ---- Mac (Apple Silicon) extras for the Better slot (optional) ----------------
+# With SSH and passwordless sudo for sysctl and purge, jnc raises the GPU memory
+# limit and clears the file cache so a big model stays fully on the GPU.
+#MAC_SSH_USER=me
+#MAC_GPU_WIRED_MB=20480
+#MAC_PURGE_ON_BETTER=1
+# Models to load back (and pin) on the Mac after a session, with their context.
+#MAC_VOICE_MODEL=
+#MAC_FAST_NUM_CTX=8192
+#MAC_VOICE_NUM_CTX=4096
+
+# ---- Restart command for your app (optional, menu option r) ------------------
+# The agent is also told to use exactly this command to restart.
+#JARVIS_RESTART_CMD=nohup bash ~/rebuild.sh > ~/rebuild_log.txt 2>&1 &
+#JARVIS_RESTART_LOG=~/rebuild_log.txt
+"""
+
+# --------------------------------------------------------------------------- output
+
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def info(msg):  print(c("36", "• ") + msg, flush=True)
+def ok(msg):    print(c("32", "✓ ") + msg, flush=True)
+def warn(msg):  print(c("33", "! ") + msg, flush=True)
+def err(msg):   print(c("31", "✗ ") + msg, flush=True)
+
+# --------------------------------------------------------------------------- config
+
+
+def load_env_file(path):
+    out = {}
+    for raw in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if val[:1] in ("'", '"'):
+            q = val[0]
+            end = val.find(q, 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        out[key] = val
+    return out
+
+
+def load_config(env_override=None):
+    """JARVIS_ENV file < config.env < real environment."""
+    tool = load_env_file(CFG_FILE) if CFG_FILE.exists() else {}
+    candidates = [env_override, os.environ.get("JARVIS_ENV"), tool.get("JARVIS_ENV")]
+    env_path = None
+    for cand in candidates:
+        if cand and Path(os.path.expanduser(str(cand))).is_file():
+            env_path = Path(os.path.expanduser(str(cand))).resolve()
+            break
+    cfg = load_env_file(env_path) if env_path else {}
+    cfg.update(tool)
+    for k, v in os.environ.items():
+        if k.startswith(("JARVIS_", "JNC_", "OLLAMA_", "MAC_", "HOME_ASSISTANT_")) or k.endswith("_PC_IP"):
+            cfg[k] = v
+    cfg["_ENV_PATH"] = str(env_path) if env_path else ""
+    cfg["JARVIS_DIR"] = os.path.abspath(os.path.expanduser(cfg.get("JARVIS_DIR") or os.getcwd()))
+    cfg["JARVIS_RESTART_CMD"] = (cfg.get("JARVIS_RESTART_CMD") or "").strip()
+    cfg.setdefault("JARVIS_RESTART_LOG", "")
+    # After a Mac session, load the Mac's everyday models back. On by default only when
+    # reading a Jarvis .env, whose server expects them to stay pinned.
+    cfg.setdefault("JNC_MAC_RESTORE", "1" if env_path else "0")
+    return cfg
+
+
+def ensure_config_template():
+    if not CFG_FILE.exists():
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        CFG_FILE.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+        return True
+    return False
+
+
+class Option:
+    def __init__(self, idx, row, cfg):
+        self.idx = idx
+        (self.key, self.device_name, self.tier, self.url_var,
+         self.model_var, self.label_var, self.ip_var) = row
+        self.device = self.device_name.lower()
+        if self.key in FAST_CODE_VARS and (cfg.get("JARVIS_OPENCODE_FAST") or "").strip().lower() == "code":
+            self.model_var, self.label_var = FAST_CODE_VARS[self.key]
+        self.url = (cfg.get(self.url_var) or "").rstrip("/")
+        override = (cfg.get("JARVIS_OPENCODE_MODEL_" + self.key.upper().replace("-", "_")) or "").strip()
+        self.model = override or (cfg.get(self.model_var) or "").strip()
+        self.overridden = bool(override)
+        self.label = override or (cfg.get(self.label_var) if self.label_var else "") or self.model
+        self.ip = cfg.get(self.ip_var) or ""
+        raw = cfg.get("JARVIS_OPENCODE_CTX_" + self.key.upper().replace("-", "_"), DEFAULT_CTX)
+        try:
+            self.ctx = int(raw)
+        except (TypeError, ValueError):
+            self.ctx = DEFAULT_CTX
+
+    @property
+    def variant(self):
+        """The Ollama copy of this model with num_ctx built in (shares the same weights)."""
+        return f"jc-{self.key}:{self.ctx // 1024}k"
+
+    def missing(self):
+        return [v for v, val in ((self.url_var, self.url), (self.model_var, self.model)) if not val]
+
+
+def build_options(cfg):
+    return [Option(i + 1, row, cfg) for i, row in enumerate(OPTIONS)]
+
+
+def pick(options, choice):
+    choice = (choice or "").strip().lower()
+    for o in options:
+        if choice in (str(o.idx), o.key):
+            return o
+    return None
+
+# --------------------------------------------------------------------------- network
+
+
+def http(url, payload=None, timeout=10):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+    return json.loads(body) if body.strip() else {}
+
+
+def ping(ip):
+    if not ip:
+        return False
+    try:
+        return subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=4).returncode == 0
+    except Exception:
+        return False
+
+
+def ollama_up(url):
+    try:
+        http(f"{url}/api/version", timeout=3)
+        return True
+    except Exception:
+        return False
+
+
+def mname(m):
+    """'qwen3.8' == 'qwen3.8:latest' (same rule as the server)."""
+    m = (m or "").strip()
+    return m if (":" in m or not m) else m + ":latest"
+
+
+def same_model(a, b):
+    return bool(a) and bool(b) and mname(a) == mname(b)
+
+
+def loaded_models(url):
+    try:
+        return [m.get("name") or m.get("model") for m in (http(f"{url}/api/ps", timeout=5).get("models") or [])]
+    except Exception:
+        return []
+
+
+def unload(url, model):
+    try:
+        http(f"{url}/api/generate", {"model": model, "keep_alive": 0, "stream": False}, timeout=60)
+        return True
+    except Exception as e:
+        warn(f"Couldn't unload {model}: {e}")
+        return False
+
+
+def preload(url, model, ctx, keep_alive=SESSION_KEEPALIVE, quiet=False):
+    t0 = time.time()
+    try:
+        http(f"{url}/api/generate", {"model": model, "keep_alive": keep_alive, "stream": False,
+                                     "options": {"num_ctx": ctx}}, timeout=900)
+        if not quiet:
+            ok(f"{model} loaded at num_ctx={ctx} ({time.time() - t0:.0f}s)")
+        return True
+    except Exception as e:
+        warn(f"Preloading {model} failed ({e}). It will load on your first message instead.")
+        return False
+
+
+def ha_press(cfg, entity):
+    base, token = cfg.get("HOME_ASSISTANT_URL"), cfg.get("HOME_ASSISTANT_TOKEN")
+    if not base or not token:
+        raise RuntimeError("HOME_ASSISTANT_URL / HOME_ASSISTANT_TOKEN aren't set")
+    domain = entity.split(".", 1)[0] if "." in entity else "button"
+    service = "press" if domain == "button" else "turn_on"
+    req = urllib.request.Request(
+        f"{base.rstrip('/')}/api/services/{domain}/{service}",
+        data=json.dumps({"entity_id": entity}).encode(), method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+    except (socket.timeout, TimeoutError):
+        pass    # a slow reply usually still means the press was delivered
+
+
+def wol_send(mac, broadcast="255.255.255.255"):
+    """Send a Wake-on-LAN magic packet to a MAC address like aa:bb:cc:dd:ee:ff."""
+    hexmac = re.sub(r"[^0-9a-fA-F]", "", mac or "")
+    if len(hexmac) != 12:
+        raise RuntimeError(f"not a MAC address: {mac!r}")
+    packet = b"\xff" * 6 + bytes.fromhex(hexmac) * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for port in (9, 7):
+            sock.sendto(packet, (broadcast, port))
+
+
+def wake_method(cfg, device):
+    """('wol', mac) or ('ha', entity) or None for a machine jnc can't wake."""
+    if device not in WAKEABLE:
+        return None
+    mac = (cfg.get(f"JNC_WOL_{device.upper()}") or "").strip()
+    if mac:
+        return ("wol", mac)
+    entity = (cfg.get(f"JNC_WAKE_{device.upper()}_ENTITY") or "").strip()
+    if entity:
+        return ("ha", entity)
+    return None
+
+
+def wake(cfg, opt, tries=28):
+    is_up = (lambda: ping(opt.ip)) if opt.ip else (lambda: ollama_up(opt.url))
+    if is_up():
+        return True
+    method = wake_method(cfg, opt.device)
+    if not method:
+        return True     # nothing to press; wait_ollama reports if it stays down
+    kind, target = method
+    how = f"sending Wake-on-LAN to {target}" if kind == "wol" else f"pressing {target} in Home Assistant"
+    info(f"{opt.device_name} PC is offline. {how[0].upper() + how[1:]} and waiting (up to ~{tries * 5 // 60} min)…")
+    for i in range(tries):
+        try:
+            if kind == "wol":
+                wol_send(target, cfg.get("JNC_WOL_BROADCAST") or "255.255.255.255")
+            else:
+                ha_press(cfg, target)
+        except Exception as e:
+            warn(f"Wake failed: {e}")
+            if "aren't set" in str(e) or "not a MAC" in str(e):
+                return False
+        time.sleep(5)
+        if is_up():
+            ok(f"{opt.device_name} PC is online.")
+            return True
+        print(c("2", f"  still waiting… ({(i + 1) * 5}s)"), flush=True)
+    err(f"{opt.device_name} PC didn't come online.")
+    return False
+
+
+def wait_ollama(cfg, opt, secs=None):
+    if ollama_up(opt.url):
+        return True
+    if secs is None:
+        secs = 180 if wake_method(cfg, opt.device) else 15
+    info(f"Waiting for Ollama at {opt.url} …")
+    end = time.time() + secs
+    while time.time() < end:
+        time.sleep(3)
+        if ollama_up(opt.url):
+            ok("Ollama is answering.")
+            return True
+    err(f"Ollama at {opt.url} isn't answering. Check it listens on the network (OLLAMA_HOST=0.0.0.0).")
+    return False
+
+
+def ensure_model(opt, assume_yes=False):
+    try:
+        names = [m.get("name") or m.get("model") for m in (http(f"{opt.url}/api/tags", timeout=10).get("models") or [])]
+    except Exception as e:
+        warn(f"Couldn't list models on {opt.device_name} ({e}); trying anyway.")
+        return True
+    if any(same_model(n, opt.model) for n in names):
+        return True
+    warn(f"{opt.model} isn't on the {opt.device_name} machine yet.")
+    if not assume_yes:
+        ans = input("  Pull it now through Ollama's API? [y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            return False
+    req = urllib.request.Request(f"{opt.url}/api/pull", method="POST",
+                                 data=json.dumps({"model": opt.model, "stream": True}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    last = ""
+    try:
+        with urllib.request.urlopen(req, timeout=None) as r:
+            for line in r:
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                if d.get("error"):
+                    err(d["error"])
+                    return False
+                st = d.get("status", "")
+                pct = f" {d['completed'] * 100 // d['total']}%" if d.get("total") and d.get("completed") else ""
+                msg = f"  {st}{pct}"
+                if msg != last:
+                    print("\r" + msg.ljust(70), end="", flush=True)
+                    last = msg
+        print()
+        ok(f"Pulled {opt.model}.")
+        return True
+    except Exception as e:
+        print()
+        err(f"Pull failed: {e}")
+        return False
+
+# --------------------------------------------------------------------------- Mac
+
+
+def mac_ssh(cfg, remote_cmd, timeout=30):
+    user, ip = cfg.get("MAC_SSH_USER"), cfg.get("MAC_IP")
+    if not user or not ip:
+        return 255, "MAC_SSH_USER / MAC_IP aren't set"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5", f"{user}@{ip}", remote_cmd]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stderr or r.stdout).strip()
+    except Exception as e:
+        return 255, str(e)
+
+
+def mac_prepare(cfg, opt):
+    """Mirror the server: Better = Mac model alone + purge; Fast = no 27B hogging memory."""
+    loaded = loaded_models(opt.url)
+    if opt.key == "mac-better":
+        others = [m for m in loaded if not same_model(m, opt.variant)]
+        for m in others:
+            unload(opt.url, m)
+        if others:
+            info(f"Unloaded {', '.join(others)} so the 27B has the Mac to itself.")
+        wired = cfg.get("MAC_GPU_WIRED_MB", "0")
+        if wired.isdigit() and int(wired) > 0:
+            rc, out = mac_ssh(cfg, f"sudo -n /usr/sbin/sysctl iogpu.wired_limit_mb={wired}")
+            ok(f"GPU memory limit set to {wired} MB.") if rc == 0 else \
+                warn(f"Couldn't raise the GPU limit over SSH ({out[:120]}). It may split CPU/GPU.")
+        if cfg.get("MAC_PURGE_ON_BETTER", "1") == "1":
+            rc, out = mac_ssh(cfg, "sudo -n /usr/sbin/purge", timeout=60)
+            ok("Mac file cache purged.") if rc == 0 else warn(f"Purge skipped ({out[:120]}).")
+    else:
+        better = cfg.get("MAC_BETTER_MODEL")
+        gone = [m for m in loaded if same_model(m, better) or (m or "").startswith("jc-mac-better")
+                or same_model(m, opt.model)]   # another copy of the same weights at a different context
+        for m in gone:
+            unload(opt.url, m)
+        if gone:
+            info(f"Unloaded {', '.join(gone)} to make room (restored when you exit).")
+
+
+def mac_restore(cfg, opt):
+    """After a Mac session: load the Mac's everyday fast and voice models back and pin them."""
+    if cfg.get("JNC_MAC_RESTORE", "0") != "1":
+        return
+    info("Restoring the Mac's fast and voice models…")
+    for mvar, cvar in (("MAC_FAST_MODEL", "MAC_FAST_NUM_CTX"), ("MAC_VOICE_MODEL", "MAC_VOICE_NUM_CTX")):
+        model = cfg.get(mvar)
+        if not model:
+            continue
+        try:
+            ctx = int(cfg.get(cvar) or DEFAULT_CTX)
+        except ValueError:
+            ctx = DEFAULT_CTX
+        if preload(opt.url, model, ctx, keep_alive=-1, quiet=True):
+            ok(f"{model} warm and pinned.")
+
+# --------------------------------------------------------------------------- opencode
+
+OFFLINE_ENV = {
+    "OPENCODE_DISABLE_AUTOUPDATE": "1",     # no update checks
+    "OPENCODE_DISABLE_MODELS_FETCH": "1",   # no model-list download from models.dev
+    "OPENCODE_DISABLE_FREE_MODELS": "1",    # no hosted free models
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",    # don't load ~/.claude prompts and skills (saves context)
+}
+
+
+def find_opencode():
+    p = shutil.which("opencode")
+    if p:
+        return p
+    for cand in (Path.home() / ".opencode/bin/opencode", Path.home() / ".local/bin/opencode",
+                 Path.home() / ".npm-global/bin/opencode"):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def model_capabilities(opt):
+    """Ollama's capability list for the model, e.g. ['completion', 'tools'], or None if unknown."""
+    try:
+        return http(f"{opt.url}/api/show", {"model": opt.model}, timeout=20).get("capabilities")
+    except Exception:
+        return None
+
+
+def make_variant(opt):
+    """Ollama's OpenAI endpoint ignores num_ctx, so bake it into a copy of the model.
+    The copy shares the original's weights (no extra disk) and is rebuilt each session,
+    so it always follows the model named in .env."""
+    try:
+        http(f"{opt.url}/api/create", {"model": opt.variant, "from": opt.model,
+                                       "parameters": {"num_ctx": opt.ctx}, "stream": False}, timeout=300)
+        return True
+    except urllib.error.HTTPError as e:
+        err(f"Couldn't create {opt.variant} on the {opt.device_name} machine: "
+            f"{e.read().decode(errors='replace')[:200]}")
+    except Exception as e:
+        err(f"Couldn't create {opt.variant} on the {opt.device_name} machine: {e}")
+    return False
+
+
+RULES = """\
+# How to work on this project (from Jarvis OpenCode)
+
+You are a local model with a SMALL context window ({ctx} tokens). Work piece by piece,
+the way a careful engineer edits a large codebase over a slow link:
+
+- Find before you read: use `grep` (or `glob`) to locate the exact file and line first.
+- Read only slices: always pass `offset` and `limit` to `read`, at most 100 lines at a
+  time. Never read a large file whole.
+- Grep for specific names (`def parse_config`), not common words like `search`,
+  which match hundreds of lines and fill your context.
+- Reviews and investigations: after each function you read, append what you found
+  (file, line, bug or "looks fine") to `.jnc-notes.md` in the project folder. Your
+  context gets summarised often and the summary loses details, so if you are unsure
+  what you already checked, read `.jnc-notes.md` first instead of re-reading code.
+  Finish by reporting from that file.
+- Edit with the `edit` tool: `oldString` should be a few lines that appear exactly once.
+  Never rewrite a whole existing file with `write`.
+- Never read, print or edit `.env` files, databases, tokens, passwords, certificates or keys.
+- After editing a Python file, check it compiles: `python3 -m py_compile <file>`.
+{restart}- Never run destructive commands (`rm -rf`, `kubectl delete`, `git reset --hard`,
+  `docker system prune`). Ask the user first.
+- Keep answers short. Say which file and lines you changed.
+"""
+
+RESTART_RULE = """\
+- To restart or rebuild the app, use exactly:
+      {cmd}
+{check}"""
+
+
+def rules_text(cfg, opt):
+    cmd = cfg.get("JARVIS_RESTART_CMD")
+    restart = ""
+    if cmd:
+        log = cfg.get("JARVIS_RESTART_LOG")
+        check = f"  then check it with: `tail -n 40 {log}`\n" if log else ""
+        restart = RESTART_RULE.format(cmd=cmd, check=check)
+    return RULES.format(ctx=opt.ctx, restart=restart)
+
+
+def write_opencode_files(cfg, opt, project_dir):
+    sess = CFG_DIR / "opencode"
+    sess.mkdir(parents=True, exist_ok=True)
+    rules = sess / "rules.md"
+    rules.write_text(rules_text(cfg, opt), encoding="utf-8")
+    out_tokens = max(4096, min(8192, opt.ctx // 4))
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"jarvis/{opt.key}",
+        "enabled_providers": ["jarvis"],
+        "share": "disabled",
+        "autoupdate": False,
+        "instructions": [str(rules)],
+        "permission": {"websearch": "deny", "webfetch": "deny", "shell": "ask"},
+        "providers": {
+            "jarvis": {
+                "name": "Jarvis OpenCode (local Ollama)",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"{opt.url}/v1"},
+                "models": {
+                    opt.key: {
+                        "modelID": opt.variant,
+                        "name": f"{opt.device_name} {opt.tier} · {opt.label}",
+                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                        "limit": {"context": opt.ctx, "output": out_tokens},
+                    }
+                },
+            }
+        },
+    }
+    path = sess / "opencode.json"
+    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return path
+
+
+def opencode_env(config_path):
+    env = os.environ.copy()
+    env.update(OFFLINE_ENV)
+    env["OPENCODE_CONFIG"] = str(config_path)
+    return env
+
+
+def prepare(cfg, opt, assume_yes=False):
+    """Wake, check, build the context variant and load it. Returns True when ready."""
+    missing = opt.missing()
+    if missing:
+        err(f"{', '.join(missing)} not set. Add it to {CFG_FILE}.")
+        return False
+    print()
+    print(c("1;36", f"{PRODUCT} by {AUTHOR}") + c("2", f"  ·  {opt.device_name} {opt.tier}"))
+    info(c("1", f"{opt.device_name} · {opt.tier} · {opt.label}") + f"  (context {opt.ctx})")
+    if opt.ctx < MIN_CTX:
+        warn(f"Context {opt.ctx} is below ~{MIN_CTX}: OpenCode's instructions and tools alone use ~7k, "
+             f"so a single file read can overflow it.")
+    if not wake(cfg, opt) or not wait_ollama(cfg, opt) or not ensure_model(opt, assume_yes):
+        return False
+    caps = model_capabilities(opt)
+    if caps is not None and "tools" not in caps:
+        err(f"{opt.model} doesn't support tool calling in Ollama (capabilities: {', '.join(caps)}). "
+            f"OpenCode needs tools to read and edit files.")
+        return False
+    if opt.device == "mac":
+        mac_prepare(cfg, opt)
+    if not make_variant(opt):
+        return False
+    info(f"Loading {opt.variant} (big models can take a minute or two)…")
+    preload(opt.url, opt.variant, opt.ctx)
+    return True
+
+
+def cleanup(cfg, opt):
+    print()
+    if cfg.get("JARVIS_CODE_KEEP_LOADED", "0") == "1":
+        info(f"Leaving {opt.variant} loaded (JARVIS_CODE_KEEP_LOADED=1).")
+    else:
+        if unload(opt.url, opt.variant):
+            ok(f"Unloaded {opt.variant} from the {opt.device_name} machine.")
+    if opt.device == "mac":
+        mac_restore(cfg, opt)
+
+
+def run_session(cfg, opt, project_dir, extra_args, assume_yes=False):
+    oc = find_opencode()
+    if not oc:
+        err("opencode isn't installed. Run:  curl -fsSL https://opencode.ai/v2/install | bash")
+        return
+    try:
+        if not prepare(cfg, opt, assume_yes):
+            return
+        config_path = write_opencode_files(cfg, opt, project_dir)
+        print(c("2", "  In OpenCode: describe the change · it greps, reads slices and edits · "
+                     "shell commands ask first · Ctrl+C or /exit back to this menu"))
+        old = signal.signal(signal.SIGINT, lambda *_: None)   # let OpenCode handle Ctrl+C, then clean up
+        try:
+            subprocess.call([oc, "--standalone", *extra_args, project_dir], cwd=project_dir,
+                            env=opencode_env(config_path))
+        finally:
+            signal.signal(signal.SIGINT, old)
+    finally:
+        cleanup(cfg, opt)
+
+
+TEST_PROMPT = ("Use the edit tool to change the line `x = 1` to `x = 2` in the file test.py. "
+               "Do not change anything else and do not create other files.")
+
+
+def test_option(cfg, opt, assume_yes=False):
+    """Can this model really drive OpenCode's tools? Asks it to edit a scratch file."""
+    import tempfile
+    oc = find_opencode()
+    if not oc:
+        err("opencode isn't installed.")
+        return False
+    passed = False
+    try:
+        if not prepare(cfg, opt, assume_yes):
+            return False
+        with tempfile.TemporaryDirectory(prefix="jnc-test-") as tmp:
+            target = Path(tmp) / "test.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+            config_path = write_opencode_files(cfg, opt, tmp)
+            info("Asking the model to edit a scratch file (up to 15 minutes on slow machines)…")
+            t0 = time.time()
+            try:
+                r = subprocess.run([oc, "run", "--standalone", "--auto", "-m", f"jarvis/{opt.key}", TEST_PROMPT],
+                                   cwd=tmp, env=opencode_env(config_path), capture_output=True,
+                                   text=True, timeout=900)
+                out = (r.stdout + r.stderr).strip()
+            except subprocess.TimeoutExpired:
+                out = "timed out after 15 minutes"
+            secs = time.time() - t0
+            result = target.read_text(encoding="utf-8")
+            passed = result.strip() == "x = 2"
+            if passed:
+                ok(f"PASS: {opt.key} edited the file through OpenCode's tools ({secs:.0f}s).")
+            else:
+                err(f"FAIL: {opt.key} didn't make the edit ({secs:.0f}s). File now: {result.strip()!r}")
+                if '"arguments"' in out or '"oldString"' in out:
+                    warn("The model wrote the tool call as plain text instead of calling the tool, so "
+                         "OpenCode never received it. This model can't drive OpenCode in Ollama: use a "
+                         f"Better option, or try another model with JARVIS_OPENCODE_MODEL_{opt.key.upper().replace('-', '_')} "
+                         f"in {CFG_FILE}.")
+                tail = "\n".join(out.splitlines()[-8:])
+                print(c("2", "  last output:\n  " + tail.replace("\n", "\n  ")))
+    finally:
+        cleanup(cfg, opt)
+    return passed
+
+
+def restart_app(cfg):
+    cmd = cfg.get("JARVIS_RESTART_CMD")
+    if not cmd:
+        warn(f"No restart command set. Add JARVIS_RESTART_CMD to {CFG_FILE}.")
+        return
+    ans = input(f"Run  {cmd}  ? [y/N] ").strip().lower()
+    if ans not in ("y", "yes"):
+        return
+    subprocess.call(cmd, shell=True, executable="/bin/bash")
+    log = os.path.expanduser(cfg.get("JARVIS_RESTART_LOG") or "")
+    if not log:
+        ok("Started.")
+        return
+    ok(f"Started. Following {log} for 20s (Ctrl+C to stop watching)…")
+    time.sleep(1)
+    try:
+        subprocess.call(["timeout", "20", "tail", "-n", "30", "-f", log])
+    except KeyboardInterrupt:
+        pass
+
+# --------------------------------------------------------------------------- UI
+
+
+def device_status(options):
+    ips = {o.device: o.ip for o in options if o.ip}
+    result = {}
+
+    def check(dev, ip):
+        result[dev] = ping(ip)
+
+    threads = [threading.Thread(target=check, args=(d, ip)) for d, ip in ips.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return result
+
+
+def menu(cfg, options):
+    status = device_status(options)
+    print()
+    print(c("1;36", f"{PRODUCT} by {AUTHOR}") + c("2", f"  ·  v{VERSION}  ·  local brains, fully offline"))
+    print(c("2", f"Project: {cfg['JARVIS_DIR']}"))
+    print()
+    for o in options:
+        dot = (c("32", "●") if status.get(o.device) else c("31", "●")) if o.ip else c("2", "○")
+        model = o.label if o.model else c("31", f"{o.model_var} not set")
+        print(f"  {c('1', o.idx)}  {dot} {o.device_name:<6} {o.tier:<7} {model:<22} {c('2', f'{o.ctx // 1024}k')}")
+    print()
+    restart = f"{c('1', 'r')}  Restart app         " if cfg.get("JARVIS_RESTART_CMD") else ""
+    print(f"  {c('1', 't')}  Test a model        {restart}{c('1', 'q')}  Quit")
+    print(c("2", "  ● green = online · red = offline (Light/Heavy are woken on demand when set up)"))
+    return input("\nChoose: ").strip().lower()
+
+
+def check(cfg, options):
+    print(c("1", f"{PRODUCT} by {AUTHOR} · setup check\n"))
+    ok(f"Config: {CFG_FILE}") if CFG_FILE.exists() else err(f"Config missing: {CFG_FILE}")
+    if cfg["_ENV_PATH"]:
+        ok(f"Also reading: {cfg['_ENV_PATH']}")
+    d = Path(cfg["JARVIS_DIR"])
+    if d.is_dir():
+        ok(f"Project folder: {d}")
+        agents = d / "AGENTS.md"
+        if agents.exists() and agents.stat().st_size > 8000:
+            warn(f"AGENTS.md is ~{agents.stat().st_size // 4} tokens and OpenCode loads it into every "
+                 f"request. Shorten it if sessions run out of context.")
+    else:
+        err(f"Project folder missing: {d}")
+    a = find_opencode()
+    if a:
+        v = subprocess.run([a, "--version"], capture_output=True, text=True, env=opencode_env("")).stdout.strip()
+        ok(f"opencode: {a} ({v})")
+        if not v.startswith("opencode v2"):
+            warn("This launcher writes OpenCode v2 config. Install v2: curl -fsSL https://opencode.ai/v2/install | bash")
+    else:
+        err("opencode not found. Run:  curl -fsSL https://opencode.ai/v2/install | bash")
+    for o in options:
+        miss = o.missing()
+        if len(miss) == 2:
+            print(c("2", f"  {o.idx} {o.key}: not set up (skipped)"))
+        elif miss:
+            err(f"{o.idx} {o.key}: {', '.join(miss)} not set")
+        else:
+            (ok if o.ctx >= MIN_CTX else warn)(f"{o.idx} {o.key}: {o.model} @ {o.url} (context {o.ctx})"
+                                               + ("  [jnc override]" if o.overridden else ""))
+    status = device_status(options)
+    for dev in ("mac", "light", "heavy"):
+        o = next((x for x in options if x.device == dev and x.url), None)
+        if not o:
+            continue
+        if not o.ip or status.get(dev):
+            up = ollama_up(o.url)
+            (ok if up else warn)(f"{o.device_name}: Ollama {'answering' if up else 'NOT answering'} at {o.url}")
+        else:
+            wm = wake_method(cfg, dev)
+            (warn if wm else err)(f"{o.device_name}: offline" + (" (will be woken on demand)" if wm else ""))
+    uses_ha = any((wake_method(cfg, d) or ("",))[0] == "ha" for d in WAKEABLE)
+    have_ha = cfg.get("HOME_ASSISTANT_URL") and cfg.get("HOME_ASSISTANT_TOKEN")
+    if uses_ha and have_ha:
+        try:
+            req = urllib.request.Request(cfg["HOME_ASSISTANT_URL"].rstrip("/") + "/api/",
+                                         headers={"Authorization": f"Bearer {cfg['HOME_ASSISTANT_TOKEN']}"})
+            urllib.request.urlopen(req, timeout=5).read()
+            ok("Home Assistant reachable (wake buttons will work)")
+        except Exception as e:
+            warn(f"Home Assistant check failed: {e}")
+    elif uses_ha:
+        warn("HOME_ASSISTANT_URL / HOME_ASSISTANT_TOKEN not set: Home Assistant wake won't work")
+    if cfg.get("MAC_SSH_USER") and cfg.get("MAC_IP"):
+        rc, out = mac_ssh(cfg, "sudo -n /usr/sbin/purge --help >/dev/null 2>&1; echo ok", timeout=15)
+        if rc == 0:
+            ok("SSH to the Mac works (Mac Better can purge and raise the GPU limit)")
+        else:
+            warn(f"SSH to the Mac failed ({out[:100]}). Mac Better still works but may spill to CPU.")
+    cmd = cfg.get("JARVIS_RESTART_CMD")
+    if cmd:
+        script = re.search(r"bash\s+(\S+)", cmd)
+        if script and not Path(os.path.expanduser(script.group(1))).exists():
+            warn(f"Restart script not found: {script.group(1)} (JARVIS_RESTART_CMD in {CFG_FILE})")
+        else:
+            ok(f"Restart command: {cmd}")
+
+
+def main(argv):
+    args, extra_args = argv, []
+    if "--" in args:
+        i = args.index("--")
+        args, extra_args = args[:i], args[i + 1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return 0
+    if "--version" in args or "-v" in args:
+        print(f"{PRODUCT} (jnc) v{VERSION} by Naresh Conda · built on OpenCode · {REPO_URL}")
+        return 0
+    env_override, dir_override, choice, assume_yes, test_target = None, None, None, False, None
+    it = iter(args)
+    for a in it:
+        if a == "--env":
+            env_override = next(it, None)
+        elif a == "--dir":
+            dir_override = next(it, None)
+        elif a in ("-y", "--yes"):
+            assume_yes = True
+        elif a in ("--check", "--list"):
+            choice = a
+        elif a == "--test":
+            choice = "--test"
+            test_target = next(it, None)
+        else:
+            choice = a
+
+    if env_override and not Path(os.path.expanduser(env_override)).is_file():
+        err(f"--env file not found: {env_override}")
+        return 1
+    created = ensure_config_template()
+    cfg = load_config(env_override)
+    if dir_override:
+        cfg["JARVIS_DIR"] = os.path.abspath(os.path.expanduser(dir_override))
+    options = build_options(cfg)
+
+    if not any(o.url and o.model for o in options) and choice != "--check":
+        if created:
+            warn(f"Created {CFG_FILE}. Set your Ollama URLs and models in it, then run `{TOOL} --check`.")
+        else:
+            err(f"No slot is set up yet. Set an Ollama URL and model in {CFG_FILE} (see `{TOOL} --check`).")
+        return 1
+    if choice == "--check":
+        check(cfg, options)
+        return 0
+    if choice == "--test":
+        targets = options if (test_target or "").lower() == "all" else [pick(options, test_target)]
+        if not targets or targets[0] is None:
+            err("Use --test <1-6|name|all>")
+            return 1
+        results = [(o.key, test_option(cfg, o, assume_yes=True)) for o in targets]
+        print()
+        for key, passed in results:
+            (ok if passed else err)(f"{key}: {'PASS' if passed else 'FAIL'}")
+        return 0 if all(p for _, p in results) else 2
+    if choice == "--list":
+        for o in options:
+            print(f"{o.idx}  {o.key:<13} {o.model or '(' + o.model_var + ' not set)'}  @ {o.url or '?'}  "
+                  f"context {o.ctx}  -> {o.variant}")
+        return 0
+    project_dir = cfg["JARVIS_DIR"]
+    if not Path(project_dir).is_dir():
+        err(f"Project folder not found: {project_dir}")
+        return 1
+
+    if choice:
+        opt = pick(options, choice)
+        if not opt:
+            err(f"Unknown option {choice!r}. Use 1-6 or one of: {', '.join(o.key for o in options)}")
+            return 1
+        run_session(cfg, opt, project_dir, extra_args, assume_yes)
+        return 0
+
+    while True:
+        try:
+            ch = menu(cfg, options)
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 0
+        if ch in ("q", "quit", "exit"):
+            return 0
+        if ch == "r" and cfg.get("JARVIS_RESTART_CMD"):
+            restart_app(cfg)
+            continue
+        if ch == "t":
+            which = input("Test which option (1-6, or all)? ").strip().lower()
+            for o in (options if which == "all" else [pick(options, which)]):
+                if o:
+                    test_option(cfg, o, assume_yes=True)
+            continue
+        opt = pick(options, ch)
+        if not opt:
+            warn("Pick 1-6, t, r or q.")
+            continue
+        try:
+            run_session(cfg, opt, project_dir, extra_args, assume_yes)
+        except KeyboardInterrupt:
+            print()
+            warn("Cancelled.")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]) or 0)
+
